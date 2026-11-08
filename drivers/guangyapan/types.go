@@ -49,13 +49,14 @@ type listResp struct {
 }
 
 type fileItem struct {
-	FileID   string `json:"fileId"`
-	ParentID string `json:"parentId"`
-	FileName string `json:"fileName"`
-	FileSize int64  `json:"fileSize"`
-	ResType  int    `json:"resType"`
-	CTime    int64  `json:"ctime"`
-	UTime    int64  `json:"utime"`
+	FileID    string `json:"fileId"`
+	ParentID  string `json:"parentId"`
+	FileName  string `json:"fileName"`
+	FileSize  int64  `json:"fileSize"`
+	ResType   int    `json:"resType"`
+	CTime     int64  `json:"ctime"`
+	UTime     int64  `json:"utime"`
+	Thumbnail string `json:"thumbnail"`
 }
 
 type downloadResp struct {

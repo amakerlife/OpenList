@@ -196,14 +196,17 @@ func (d *GuangYaPan) List(ctx context.Context, dir model.Obj, args model.ListArg
 			return nil, err
 		}
 		for _, item := range resp.Data.List {
-			res = append(res, &model.Object{
-				ID:       item.FileID,
-				Path:     parentID,
-				Name:     item.FileName,
-				Size:     item.FileSize,
-				Modified: unixOrZero(item.UTime),
-				Ctime:    unixOrZero(item.CTime),
-				IsFolder: item.ResType == 2,
+			res = append(res, &model.ObjThumb{
+				Object: model.Object{
+					ID:       item.FileID,
+					Path:     parentID,
+					Name:     item.FileName,
+					Size:     item.FileSize,
+					Modified: unixOrZero(item.UTime),
+					Ctime:    unixOrZero(item.CTime),
+					IsFolder: item.ResType == 2,
+				},
+				Thumbnail: model.Thumbnail{Thumbnail: item.Thumbnail},
 			})
 		}
 		if len(resp.Data.List) < d.PageSize {
