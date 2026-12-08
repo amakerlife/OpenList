@@ -2,7 +2,6 @@ package guangyapan_skill
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,7 +16,6 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/go-resty/resty/v2"
 	"github.com/google/uuid"
-	"github.com/skip2/go-qrcode"
 )
 
 const (
@@ -39,6 +37,30 @@ const (
 
 var errAuthExpired = errors.New("GuangYaPan login session expired")
 
+type deviceCodeResult struct {
+	DeviceCode      string
+	VerificationURI string
+	ExpiresAt       time.Time
+	Interval        int
+}
+
+type devicePollStatus int
+
+const (
+	devicePollPending devicePollStatus = iota
+	devicePollSlowDown
+	devicePollExpired
+	devicePollDenied
+	devicePollSucceeded
+)
+
+type devicePollResult struct {
+	Status       devicePollStatus
+	AccessToken  string
+	RefreshToken string
+	Sub          string
+}
+
 type GuangYaPanSkill struct {
 	model.Storage
 	Addition
@@ -48,6 +70,9 @@ type GuangYaPanSkill struct {
 
 	resolvedRootFolderID string
 	rootFolderResolved   bool
+
+	loginSessionMu sync.Mutex
+	loginSessionID string
 
 	// refreshMu serializes token refresh calls; tokenMu protects AccessToken/RefreshToken reads/writes.
 	// Lock ordering when both are acquired: refreshMu -> tokenMu.
@@ -90,6 +115,8 @@ func skillAgentHeaders(deviceID string) map[string]string {
 }
 
 func (d *GuangYaPanSkill) Init(ctx context.Context) error {
+	d.clearWebLoginSession()
+
 	d.ClientID = strings.TrimSpace(d.ClientID)
 	if d.ClientID == "" {
 		d.ClientID = defaultClientID
@@ -110,9 +137,6 @@ func (d *GuangYaPanSkill) Init(ctx context.Context) error {
 
 	d.RootPath = strings.TrimSpace(d.RootPath)
 	d.setTokens(strings.TrimSpace(d.AccessToken), strings.TrimSpace(d.RefreshToken))
-	d.DeviceCode = strings.TrimSpace(d.DeviceCode)
-	d.VerificationURI = strings.TrimSpace(d.VerificationURI)
-	d.DeviceExpiresAt = strings.TrimSpace(d.DeviceExpiresAt)
 	d.resolvedRootFolderID = ""
 	d.rootFolderResolved = false
 
@@ -133,7 +157,7 @@ func (d *GuangYaPanSkill) Init(ctx context.Context) error {
 
 	accessToken, refreshToken := d.getTokens()
 
-	// Priority: access_token -> refresh_token -> OAuth device login.
+	// Priority: access_token -> refresh_token -> web login link (phone SMS / QR).
 	// Preserve existing credentials on transient/network errors instead of discarding them.
 	if accessToken != "" {
 		err := d.validateToken(ctx)
@@ -160,22 +184,40 @@ func (d *GuangYaPanSkill) Init(ctx context.Context) error {
 			d.setTokens("", "")
 		}
 	}
-	if d.DeviceCode == "" || d.deviceExpired() {
-		return d.beginDeviceLogin(ctx)
+
+	return d.beginWebLogin(ctx)
+}
+
+func (d *GuangYaPanSkill) beginWebLogin(ctx context.Context) error {
+	// Best-effort pre-fetch of device QR code for the secondary QR tab;
+	// phone SMS login works even if this fails.
+	initialQR, _ := d.requestDeviceCode(ctx)
+	s, err := defaultWebLoginManager.createSession(d, initialQR)
+	if err != nil {
+		return fmt.Errorf("create web login session failed: %w", err)
 	}
-	if err := d.pollDeviceLogin(ctx); err != nil {
-		return err
+	d.loginSessionMu.Lock()
+	oldID := d.loginSessionID
+	d.loginSessionID = s.id
+	d.loginSessionMu.Unlock()
+	if oldID != "" && oldID != s.id {
+		defaultWebLoginManager.removeSession(oldID)
 	}
-	if tok, _ := d.getTokens(); tok == "" {
-		return errors.New("device login did not return an access token")
+	return d.webLoginPrompt(s)
+}
+
+func (d *GuangYaPanSkill) clearWebLoginSession() {
+	d.loginSessionMu.Lock()
+	id := d.loginSessionID
+	d.loginSessionID = ""
+	d.loginSessionMu.Unlock()
+	if id != "" {
+		defaultWebLoginManager.removeSession(id)
 	}
-	if err := d.validateToken(ctx); err != nil {
-		return err
-	}
-	return d.prepareRootFolder(ctx)
 }
 
 func (d *GuangYaPanSkill) Drop(ctx context.Context) error {
+	d.clearWebLoginSession()
 	return nil
 }
 
@@ -610,7 +652,10 @@ func (d *GuangYaPanSkill) refreshToken(ctx context.Context, failedAccessToken, f
 	return nil
 }
 
-func (d *GuangYaPanSkill) beginDeviceLogin(ctx context.Context) error {
+func (d *GuangYaPanSkill) requestDeviceCode(ctx context.Context) (*deviceCodeResult, error) {
+	if d.accountClient == nil {
+		return nil, errors.New("account client is not initialized")
+	}
 	var out deviceCodeResp
 	resp, err := d.accountClient.R().
 		SetContext(ctx).
@@ -626,67 +671,67 @@ func (d *GuangYaPanSkill) beginDeviceLogin(ctx context.Context) error {
 		SetError(&out).
 		Post("/v1/auth/device/code")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	decodeFallbackJSON(resp.Body(), &out)
 	if resp.IsError() || strings.TrimSpace(out.DeviceCode) == "" {
-		return fmt.Errorf("request device login failed: %s", d.accountErr(out.ErrorDescription, out.Error, resp))
+		return nil, fmt.Errorf("request device login failed: %s", d.accountErr(out.ErrorDescription, out.Error, resp))
 	}
 
 	verificationURI := selectVerificationURI(d.authOrigin(), out.VerificationURIComplete, out.ShortURIComplete)
 	if verificationURI == "" {
-		return errors.New("device login returned an invalid verification URI")
+		return nil, errors.New("device login returned an invalid verification URI")
 	}
-	d.DeviceCode = strings.TrimSpace(out.DeviceCode)
-	d.VerificationURI = verificationURI
-	d.DeviceInterval = positiveInt(out.Interval, 3)
-	d.DeviceExpiresAt = time.Now().Add(time.Duration(positiveInt(out.ExpiresIn, 300)) * time.Second).UTC().Format(time.RFC3339)
-	d.persist()
-	return d.deviceLoginPrompt("请使用光鸭 App 的扫一扫扫描二维码，确认登录后再次保存此存储")
+	return &deviceCodeResult{
+		DeviceCode:      strings.TrimSpace(out.DeviceCode),
+		VerificationURI: verificationURI,
+		ExpiresAt:       time.Now().Add(time.Duration(positiveInt(out.ExpiresIn, 300)) * time.Second).UTC(),
+		Interval:        positiveInt(out.Interval, 3),
+	}, nil
 }
 
-func (d *GuangYaPanSkill) pollDeviceLogin(ctx context.Context) error {
+func (d *GuangYaPanSkill) pollDeviceCodeOnce(ctx context.Context, deviceCode string) (*devicePollResult, error) {
+	if d.accountClient == nil {
+		return nil, errors.New("account client is not initialized")
+	}
 	var out tokenResp
 	resp, err := d.accountClient.R().
 		SetContext(ctx).
 		SetBody(map[string]any{
 			"client_id":   d.ClientID,
 			"grant_type":  "urn:ietf:params:oauth:grant-type:device_code",
-			"device_code": d.DeviceCode,
+			"device_code": deviceCode,
 		}).
 		SetResult(&out).
 		SetError(&out).
 		Post("/v1/auth/token")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	decodeFallbackJSON(resp.Body(), &out)
 
 	switch strings.ToLower(strings.TrimSpace(out.Error)) {
 	case "authorization_pending":
-		return d.deviceLoginPrompt("二维码尚未确认，请确认登录后再次保存此存储")
+		return &devicePollResult{Status: devicePollPending}, nil
 	case "slow_down":
-		d.DeviceInterval += 5
-		d.persist()
-		return d.deviceLoginPrompt("登录服务要求降低轮询频率，请稍后再次保存此存储")
+		return &devicePollResult{Status: devicePollSlowDown}, nil
 	case "expired_token":
-		d.clearDeviceLogin()
-		return d.beginDeviceLogin(ctx)
+		return &devicePollResult{Status: devicePollExpired}, nil
 	case "access_denied":
-		d.clearDeviceLogin()
-		d.persist()
-		return errors.New("用户已取消光鸭登录")
+		return &devicePollResult{Status: devicePollDenied}, nil
 	}
 	if resp.IsError() {
-		return fmt.Errorf("device login polling failed: status=%d body=%s", resp.StatusCode(), strings.TrimSpace(resp.String()))
+		return nil, fmt.Errorf("device login polling failed: status=%d body=%s", resp.StatusCode(), strings.TrimSpace(resp.String()))
 	}
 	if strings.TrimSpace(out.AccessToken) == "" || strings.TrimSpace(out.RefreshToken) == "" || strings.TrimSpace(out.Sub) == "" {
-		return fmt.Errorf("device login returned incomplete credentials: %s", d.accountErr(out.ErrorDesc, out.Error, resp))
+		return nil, fmt.Errorf("device login returned incomplete credentials: %s", d.accountErr(out.ErrorDesc, out.Error, resp))
 	}
-	d.setTokens(strings.TrimSpace(out.AccessToken), strings.TrimSpace(out.RefreshToken))
-	d.clearDeviceLogin()
-	d.persist()
-	return nil
+	return &devicePollResult{
+		Status:       devicePollSucceeded,
+		AccessToken:  strings.TrimSpace(out.AccessToken),
+		RefreshToken: strings.TrimSpace(out.RefreshToken),
+		Sub:          strings.TrimSpace(out.Sub),
+	}, nil
 }
 
 func (d *GuangYaPanSkill) authOrigin() string {
@@ -694,33 +739,6 @@ func (d *GuangYaPanSkill) authOrigin() string {
 		return strings.TrimSpace(d.accountClient.BaseURL)
 	}
 	return accountBaseURL
-}
-
-func (d *GuangYaPanSkill) deviceLoginPrompt(message string) error {
-	if !validVerificationURIForOrigin(d.VerificationURI, d.authOrigin()) {
-		return errors.New(message)
-	}
-	qr, err := qrcode.Encode(d.VerificationURI, qrcode.Medium, 256)
-	if err != nil {
-		return fmt.Errorf("generate device login QR code: %w", err)
-	}
-	expires := d.DeviceExpiresAt
-	return fmt.Errorf("%s\n二维码有效期至 %s\n<img src=\"data:image/png;base64,%s\" alt=\"GuangYaPan login QR code\"/>", message, expires, base64.StdEncoding.EncodeToString(qr))
-}
-
-func (d *GuangYaPanSkill) clearDeviceLogin() {
-	d.DeviceCode = ""
-	d.VerificationURI = ""
-	d.DeviceExpiresAt = ""
-	d.DeviceInterval = 0
-}
-
-func (d *GuangYaPanSkill) deviceExpired() bool {
-	if d.DeviceExpiresAt == "" {
-		return true
-	}
-	expires, err := time.Parse(time.RFC3339, d.DeviceExpiresAt)
-	return err != nil || !expires.After(time.Now())
 }
 
 func selectVerificationURI(authBase string, candidates ...string) string {

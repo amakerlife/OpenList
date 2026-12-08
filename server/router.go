@@ -2,6 +2,7 @@ package server
 
 import (
 	"github.com/OpenListTeam/OpenList/v4/cmd/flags"
+	"github.com/OpenListTeam/OpenList/v4/drivers/guangyapan_skill"
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/message"
 	multipartPkg "github.com/OpenListTeam/OpenList/v4/internal/multipart"
@@ -88,6 +89,7 @@ func Init(e *gin.Engine) {
 	api.GET("/auth/sso_callback", handles.SSOLoginCallback)
 	api.GET("/auth/get_sso_id", handles.SSOLoginCallback)
 	api.GET("/auth/sso_get_token", handles.SSOLoginCallback)
+	guangyapan_skill.RegisterWebLoginRoutes(g)
 
 	// webauthn
 	api.GET("/authn/webauthn_begin_login", handles.BeginAuthnLogin)

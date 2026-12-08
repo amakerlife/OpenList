@@ -17,7 +17,9 @@ import (
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
+	"github.com/gin-gonic/gin"
 	"github.com/go-resty/resty/v2"
 )
 
@@ -72,7 +74,6 @@ func TestPostAPIRefreshesOAuthTokenOnce(t *testing.T) {
 	d.apiClient = resty.New().SetBaseURL(apiServer.URL)
 	d.accountClient = resty.New().SetBaseURL(authServer.URL)
 
-	// Run two concurrent requests to verify single refresh and zero data race.
 	var wg sync.WaitGroup
 	errs := make(chan error, 2)
 	for i := 0; i < 2; i++ {
@@ -151,94 +152,192 @@ func TestPostAPIRejectsNonJSONAndAllowsCodes(t *testing.T) {
 	}
 }
 
-func TestPollDeviceLoginHTTP400States(t *testing.T) {
+func TestPollDeviceCodeOnceHTTP400States(t *testing.T) {
 	var tokenErr string
-	var deviceCodeCalls atomic.Int32
+	authServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/v1/auth/token" {
+			http.NotFound(w, r)
+			return
+		}
+		if tokenErr != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprintf(w, `{"error":%q,"error_description":"desc"}`, tokenErr)
+			return
+		}
+		_, _ = w.Write([]byte(`{"access_token":"acc-1","refresh_token":"ref-1","sub":"user-1"}`))
+	}))
+	defer authServer.Close()
+
+	d := &GuangYaPanSkill{Addition: Addition{ClientID: defaultClientID}}
+	d.accountClient = resty.NewWithClient(authServer.Client()).SetBaseURL(authServer.URL)
+
+	cases := []struct {
+		oauthErr string
+		want     devicePollStatus
+	}{
+		{"authorization_pending", devicePollPending},
+		{"slow_down", devicePollSlowDown},
+		{"expired_token", devicePollExpired},
+		{"access_denied", devicePollDenied},
+		{"", devicePollSucceeded},
+	}
+	for _, tc := range cases {
+		tokenErr = tc.oauthErr
+		res, err := d.pollDeviceCodeOnce(context.Background(), "dc-0")
+		if err != nil {
+			t.Fatalf("oauthErr=%q returned err: %v", tc.oauthErr, err)
+		}
+		if res.Status != tc.want {
+			t.Fatalf("oauthErr=%q status=%v, want %v", tc.oauthErr, res.Status, tc.want)
+		}
+		if tc.want == devicePollSucceeded && (res.AccessToken != "acc-1" || res.RefreshToken != "ref-1" || res.Sub != "user-1") {
+			t.Fatalf("unexpected credentials: %+v", res)
+		}
+	}
+}
+
+func TestWebLoginFlowEndToEnd(t *testing.T) {
+	gin.SetMode(gin.TestMode)
 
 	var authServer *httptest.Server
 	authServer = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/v1/auth/device/code":
-			n := deviceCodeCalls.Add(1)
-			_, _ = fmt.Fprintf(w, `{"device_code":"dc-%d","verification_uri_complete":"%s/device/dc-%d","expires_in":300,"interval":3}`, n, authServer.URL, n)
+			_, _ = fmt.Fprintf(w, `{"device_code":"dc-web","verification_uri_complete":"%s/device/dc-web","expires_in":300,"interval":30}`, authServer.URL)
 		case "/v1/auth/token":
-			if tokenErr != "" {
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = fmt.Fprintf(w, `{"error":%q,"error_description":"desc"}`, tokenErr)
-				return
-			}
-			_, _ = w.Write([]byte(`{"access_token":"acc-1","refresh_token":"ref-1","sub":"user-1"}`))
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"authorization_pending"}`))
 		default:
 			http.NotFound(w, r)
 		}
 	}))
 	defer authServer.Close()
 
-	newDriver := func() *GuangYaPanSkill {
-		d := &GuangYaPanSkill{Addition: Addition{
-			ClientID:        defaultClientID,
-			DeviceCode:      "dc-0",
-			VerificationURI: authServer.URL + "/device/dc-0",
-			DeviceExpiresAt: "2099-01-01T00:00:00Z",
-			DeviceInterval:  3,
-		}}
-		d.accountClient = resty.NewWithClient(authServer.Client()).SetBaseURL(authServer.URL)
-		return d
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/assets/v1/get_assets" && r.Header.Get("Authorization") == "Bearer web-access" {
+			_, _ = w.Write([]byte(`{"code":0,"msg":"success","data":{"totalSpaceSize":1000,"usedSpaceSize":100}}`))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"code":110,"msg":"expired"}`))
+	}))
+	defer apiServer.Close()
+
+	mgr := &webLoginManager{
+		byID:         make(map[string]*webLoginSession),
+		byEntryToken: make(map[string]*webLoginSession),
+	}
+	router := gin.New()
+	mgr.registerRoutes(router.Group(""))
+
+	d := &GuangYaPanSkill{Addition: Addition{
+		ClientID: defaultClientID,
+		DeviceID: newSkillDeviceID(),
+	}}
+	d.accountClient = resty.NewWithClient(authServer.Client()).SetBaseURL(authServer.URL)
+	d.apiClient = resty.New().SetBaseURL(apiServer.URL)
+
+	initialQR, err := d.requestDeviceCode(context.Background())
+	if err != nil {
+		t.Fatalf("requestDeviceCode failed: %v", err)
+	}
+	sess, err := mgr.createSession(d, initialQR)
+	if err != nil {
+		t.Fatalf("createSession failed: %v", err)
+	}
+	defer mgr.removeSession(sess.id)
+
+	// 1. Prompt contains clickable entry link.
+	promptErr := d.webLoginPrompt(sess)
+	if promptErr == nil || !strings.Contains(promptErr.Error(), "/guangyapan_skill_login/entry/"+sess.entryToken) {
+		t.Fatalf("unexpected webLoginPrompt: %v", promptErr)
 	}
 
-	// 1. authorization_pending (HTTP 400) keeps device code and returns QR prompt.
-	tokenErr = "authorization_pending"
-	d := newDriver()
-	err := d.pollDeviceLogin(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "data:image/png;base64,") || !strings.Contains(err.Error(), "二维码尚未确认") {
-		t.Fatalf("authorization_pending err = %v, want QR prompt", err)
+	// 2. Entry redirects and sets HttpOnly session cookie.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, webLoginRoutePrefix+"/entry/"+sess.entryToken, nil)
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("entry status = %d, want 302", rec.Code)
 	}
-	if d.DeviceCode != "dc-0" {
-		t.Fatalf("DeviceCode = %q, want dc-0 preserved", d.DeviceCode)
+	cookies := rec.Result().Cookies()
+	if len(cookies) == 0 || !cookies[0].HttpOnly {
+		t.Fatalf("expected HttpOnly session cookie, got %+v", cookies)
+	}
+	loginLoc := rec.Header().Get("Location")
+
+	// 3. Login page requires valid cookie.
+	recNoCookie := httptest.NewRecorder()
+	router.ServeHTTP(recNoCookie, httptest.NewRequest(http.MethodGet, loginLoc, nil))
+	if recNoCookie.Code != http.StatusForbidden {
+		t.Fatalf("login page without cookie = %d, want 403", recNoCookie.Code)
 	}
 
-	// 2. slow_down (HTTP 400) increments DeviceInterval by 5 and returns QR prompt.
-	tokenErr = "slow_down"
-	d = newDriver()
-	err = d.pollDeviceLogin(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "data:image/png;base64,") {
-		t.Fatalf("slow_down err = %v, want QR prompt", err)
+	// 4. Login page renders phone tab as default with adapted asset paths.
+	recPage := httptest.NewRecorder()
+	reqPage := httptest.NewRequest(http.MethodGet, loginLoc, nil)
+	reqPage.AddCookie(cookies[0])
+	router.ServeHTTP(recPage, reqPage)
+	if recPage.Code != http.StatusOK {
+		t.Fatalf("login page status = %d, want 200", recPage.Code)
 	}
-	if d.DeviceInterval != 8 {
-		t.Fatalf("DeviceInterval = %d, want 8", d.DeviceInterval)
-	}
-
-	// 3. expired_token (HTTP 400) clears old code and starts a fresh device login.
-	tokenErr = "expired_token"
-	d = newDriver()
-	err = d.pollDeviceLogin(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "data:image/png;base64,") {
-		t.Fatalf("expired_token err = %v, want refreshed QR prompt", err)
-	}
-	if d.DeviceCode != "dc-1" {
-		t.Fatalf("DeviceCode = %q, want dc-1", d.DeviceCode)
+	body := recPage.Body.String()
+	if !strings.Contains(body, `data-default-tab="phone"`) || !strings.Contains(body, `assets/login-client.js`) || !strings.Contains(body, `<svg `) {
+		t.Fatalf("login page missing expected elements")
 	}
 
-	// 4. access_denied (HTTP 400) clears device login state and returns cancel error.
-	tokenErr = "access_denied"
-	d = newDriver()
-	err = d.pollDeviceLogin(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "取消") {
-		t.Fatalf("access_denied err = %v, want cancel message", err)
-	}
-	if d.DeviceCode != "" || d.VerificationURI != "" {
-		t.Fatalf("expected device login state cleared, got code=%q uri=%q", d.DeviceCode, d.VerificationURI)
+	// 5. Captcha callback redirects when captcha_token is present without sdk_callback prefix.
+	recCap := httptest.NewRecorder()
+	router.ServeHTTP(recCap, httptest.NewRequest(http.MethodGet, webLoginRoutePrefix+"/captcha-callback?captcha_token=abc", nil))
+	if recCap.Code != http.StatusFound || !strings.Contains(recCap.Header().Get("Location"), "sdk_callback=1&captcha_token=abc") {
+		t.Fatalf("captcha-callback redirect = %d loc=%q", recCap.Code, recCap.Header().Get("Location"))
 	}
 
-	// 5. HTTP 200 succeeds and clears device login state.
-	tokenErr = ""
-	d = newDriver()
-	if err := d.pollDeviceLogin(context.Background()); err != nil {
-		t.Fatalf("pollDeviceLogin succeeded path err = %v", err)
+	// 6. Embedded assets are served.
+	recJS := httptest.NewRecorder()
+	router.ServeHTTP(recJS, httptest.NewRequest(http.MethodGet, webLoginRoutePrefix+"/assets/login-client.js", nil))
+	if recJS.Code != http.StatusOK || !strings.Contains(recJS.Body.String(), `dataset.sessionBase`) {
+		t.Fatalf("login-client.js status = %d or missing adapted path", recJS.Code)
 	}
-	if d.AccessToken != "acc-1" || d.RefreshToken != "ref-1" || d.DeviceCode != "" {
-		t.Fatalf("unexpected driver state after login: access=%q refresh=%q dc=%q", d.AccessToken, d.RefreshToken, d.DeviceCode)
+
+	// 7. Complete rejects wrong CSRF token.
+	completeURL := webLoginRoutePrefix + "/session/" + sess.id + "/complete"
+	badCompleteReq := httptest.NewRequest(http.MethodPost, completeURL, strings.NewReader(`{"credentials":{"access_token":"web-access","refresh_token":"web-refresh","sub":"u1"}}`))
+	badCompleteReq.AddCookie(cookies[0])
+	badCompleteReq.Header.Set("X-CSRF-Token", "wrong")
+	recBadComplete := httptest.NewRecorder()
+	router.ServeHTTP(recBadComplete, badCompleteReq)
+	if recBadComplete.Code != http.StatusForbidden {
+		t.Fatalf("complete with bad CSRF = %d, want 403", recBadComplete.Code)
+	}
+
+	// 8. Complete succeeds with valid cookie + CSRF, updates tokens and storage status to WORK.
+	goodCompleteReq := httptest.NewRequest(http.MethodPost, completeURL, strings.NewReader(`{"credentials":{"access_token":"web-access","refresh_token":"web-refresh","sub":"u1"}}`))
+	goodCompleteReq.AddCookie(cookies[0])
+	goodCompleteReq.Header.Set("X-CSRF-Token", sess.csrfToken)
+	recGoodComplete := httptest.NewRecorder()
+	router.ServeHTTP(recGoodComplete, goodCompleteReq)
+	if recGoodComplete.Code != http.StatusOK {
+		t.Fatalf("complete status = %d body=%s, want 200", recGoodComplete.Code, recGoodComplete.Body.String())
+	}
+	gotAccess, gotRefresh := d.getTokens()
+	if gotAccess != "web-access" || gotRefresh != "web-refresh" {
+		t.Fatalf("tokens after web login = (%q, %q), want (web-access, web-refresh)", gotAccess, gotRefresh)
+	}
+	if d.GetStorage().Status != op.WORK {
+		t.Fatalf("storage status = %q, want %q", d.GetStorage().Status, op.WORK)
+	}
+
+	// 9. Status reports SUCCEEDED after completion.
+	recStatus := httptest.NewRecorder()
+	reqStatus := httptest.NewRequest(http.MethodGet, webLoginRoutePrefix+"/session/"+sess.id+"/status", nil)
+	reqStatus.AddCookie(cookies[0])
+	router.ServeHTTP(recStatus, reqStatus)
+	if recStatus.Code != http.StatusOK || !strings.Contains(recStatus.Body.String(), `"SUCCEEDED"`) {
+		t.Fatalf("status after complete = %d body=%s", recStatus.Code, recStatus.Body.String())
 	}
 }
 
@@ -291,19 +390,13 @@ func TestDeviceLoginHelpers(t *testing.T) {
 	if validVerificationURI("https://evil.example.com/device/abc") {
 		t.Fatal("accepted foreign-origin verification URI")
 	}
-	// Falls back to short_uri_complete when verification_uri_complete has invalid origin.
 	gotURI := selectVerificationURI(accountBaseURL, "https://evil.example.com/bad", "https://account.guangyapan.com/s/ok")
 	if gotURI != "https://account.guangyapan.com/s/ok" {
 		t.Fatalf("selectVerificationURI = %q, want fallback URI", gotURI)
 	}
-
-	d := &GuangYaPanSkill{Addition: Addition{
-		VerificationURI: "https://account.guangyapan.com/device/abc",
-		DeviceExpiresAt: "2099-01-01T00:00:00Z",
-	}}
-	err := d.deviceLoginPrompt("scan")
-	if err == nil || !strings.Contains(err.Error(), "data:image/png;base64,") {
-		t.Fatalf("device prompt = %v, want embedded PNG", err)
+	svg, err := renderQRSvg("https://account.guangyapan.com/device/abc")
+	if err != nil || !strings.HasPrefix(svg, "<svg ") || !strings.HasSuffix(svg, "</svg>") {
+		t.Fatalf("renderQRSvg failed: err=%v svg_prefix=%q", err, svg[:min(30, len(svg))])
 	}
 }
 
@@ -331,7 +424,7 @@ func TestListPaginationAndPageSizeClamp(t *testing.T) {
 
 	d := &GuangYaPanSkill{Addition: Addition{
 		AccessToken: "tok",
-		PageSize:    500, // exceeds API limit of 100
+		PageSize:    500,
 	}}
 	d.apiClient = resty.New().SetBaseURL(apiServer.URL)
 
@@ -467,7 +560,6 @@ func TestUploadOSSEndpointCnameAndCallback(t *testing.T) {
 }
 
 func TestUploadSigV4OBSAndTOS(t *testing.T) {
-	// 1. OBS (provider=3) multipart upload via SigV4 service=s3.
 	var obsAuthHeaders []string
 	var obsReceived []byte
 	obsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -518,7 +610,6 @@ func TestUploadSigV4OBSAndTOS(t *testing.T) {
 		}
 	}
 
-	// 2. TOS (provider=4) small file (<5 MiB) uses single PutObject with SigV4 service=tos.
 	var tosMethod, tosAuth string
 	var tosReceived []byte
 	tosServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -554,7 +645,6 @@ func TestUploadSigV4OBSAndTOS(t *testing.T) {
 		t.Fatalf("unexpected TOS SigV4 Authorization header: %q", tosAuth)
 	}
 
-	// 3. Unsupported provider (COS=2) fails cleanly.
 	cosToken := &uploadTokenData{
 		Provider:        flexInt(providerCOS),
 		BucketName:      "cos-bucket",
@@ -569,13 +659,11 @@ func TestUploadSigV4OBSAndTOS(t *testing.T) {
 }
 
 func TestCIDHasherMatches3SegmentAlgorithm(t *testing.T) {
-	// Test >= 3*20480 bytes (e.g. 100 KiB)
 	data := make([]byte, 100*1024)
 	for i := range data {
 		data[i] = byte(i*31 + 7)
 	}
 	c := newCIDHasher(int64(len(data)))
-	// Write in irregular chunks to test boundary slicing.
 	for off := 0; off < len(data); {
 		step := 4093
 		end := min(off+step, len(data))
